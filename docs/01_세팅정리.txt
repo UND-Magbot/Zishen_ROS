@@ -1,0 +1,199 @@
+================================================================================
+ zsRobot (GENISOM 智深 4족로봇) 자율주행 시스템 — 처음부터 세팅 정리
+ 최종 업데이트: 2026-06-23
+================================================================================
+
+이 문서는 "맨땅에서 다시 세팅"할 때 보고 그대로 따라하는 참조 문서다.
+실제 사용법(매핑/네비)은 [02_매핑_Nav2_메뉴얼.txt] 참조.
+
+================================================================================
+0. 전체 구성 한눈에
+================================================================================
+
+[윈도우 PC] --WiFi--> [IPC: und-MINIPC-PL64] <== 모든 ROS2가 여기서 돎
+                          |  eno2(192.168.1.5)   --- Livox Mid-360S 라이다 (192.168.1.162)
+                          |  enp3s0(192.168.168.100) --- 4족로봇 (192.168.168.168)
+
+- IPC = 메인 컴퓨터 (SLAM/Localization/Nav2/로봇제어 전부 여기)
+- 로봇 = zsl-1w (wheel-foot 4족), 자체 모션컨트롤러 탑재
+- 라이다 = Livox Mid-360S (★신형, 구형 Mid-360 아님!)
+
+작업 폴더: /opt/zsrobot/
+
+================================================================================
+1. 접속 정보
+================================================================================
+
+[IPC]  ssh und@192.168.0.68   (비번 1234)  / 호스트 und-MINIPC-PL64 / Ubuntu22.04 x86_64
+[로봇] ssh firefly@192.168.168.168  (비번 firefly) / aarch64 Ubuntu22.04
+[라이다] Livox Mid-360S, 센서 192.168.1.162 / IPC수신 192.168.1.5
+
+* rviz는 윈도우의 MobaXterm에서 X11 포워딩으로 띄움 (echo $DISPLAY 값 있어야 함)
+
+================================================================================
+2. IPC 네트워크 (NetworkManager 고정 IP — 이미 설정됨, 재부팅 보존)
+================================================================================
+
+wlo1  (WiFi)  192.168.0.68/24      사용자망/인터넷/SSH
+eno2  (유선)  192.168.1.5/24       라이다망   (NM 프로필명: lidar-livox)
+enp3s0(유선)  192.168.168.100/24   로봇망     (NM 프로필명: robot-lan)
+
+* 다시 설정해야 하면:
+  sudo nmcli con mod lidar-livox ipv4.method manual ipv4.addresses 192.168.1.5/24 ipv4.never-default yes
+  sudo nmcli con mod robot-lan   ipv4.method manual ipv4.addresses 192.168.168.100/24 ipv4.never-default yes
+  sudo nmcli con up lidar-livox && sudo nmcli con up robot-lan
+
+================================================================================
+3. IPC 소프트웨어 설치 (이미 다 됨 / 재설치 시 순서)
+================================================================================
+
+(1) ROS2 Humble + Zenoh RMW
+    - ros-humble-desktop, ros-dev-tools, ros-humble-rmw-zenoh-cpp
+    - python3-colcon-common-extensions, python3-rosdep
+    - ~/.bashrc 끝에 아래 추가됨:
+        source /opt/ros/humble/setup.bash
+        export RMW_IMPLEMENTATION=rmw_zenoh_cpp
+        export ROS_DOMAIN_ID=89
+        source /opt/zsrobot/zsrobot_ws/install/setup.bash
+        source /opt/zsrobot/zsrobot_ws/src/genisom_roamerx_open/install/setup.bash
+    ★ rmw_zenoh는 라우터 데몬이 떠 있어야 통신됨:
+        ros2 run rmw_zenoh_cpp rmw_zenohd   (start 스크립트들이 자동 실행)
+
+(2) Livox-SDK2 (라이다 SDK)  — v1.3.1, /usr/local 에 설치 + sudo ldconfig
+    git clone https://github.com/Livox-SDK/Livox-SDK2 → cmake/make/make install
+
+(3) livox_ros_driver2  (워크스페이스: /opt/zsrobot/zsrobot_ws/src/)
+    ★ 핵심: 라이다가 Mid-360S라 신형 전용 설정 사용
+      - config: MID360s_config.json  (lidar IP 192.168.1.162, host 192.168.1.5)
+      - launch: msg_MID360s_launch.py  (★ MID360_ 아님, MID360s_)
+    빌드:  cd src/livox_ros_driver2 && ./build.sh humble
+      또는 colcon build --packages-select livox_ros_driver2
+
+(4) genisom_roamerx_open  (SLAM + Nav2/navigo 스택)
+    git clone https://github.com/zsibot/genisom_roamerx_open.git → /opt/zsrobot/zsrobot_ws/src/
+    의존성(아래 명령으로 직접 설치 — 스크립트는 sudo 비번 때문에 백그라운드서 실패함):
+      sudo apt install -y ros-humble-controller-interface ros-humble-controller-manager \
+        ros-humble-controller-manager-msgs ros-humble-control-msgs ros-humble-control-toolbox \
+        ros-humble-xacro ros-humble-pcl-conversions ros-humble-pcl-msgs ros-humble-pcl-ros \
+        ros-humble-slam-toolbox ros-humble-behaviortree-cpp ros-humble-navigation2 \
+        libsdl2-dev libsdl2-ttf-dev libompl-dev ros-humble-rviz2 ros-humble-vision-msgs \
+        ros-humble-pointcloud-to-laserscan gcc g++ ninja-build make build-essential git
+    ★ lcm 의존성(빌드 에러 방지):
+      sudo apt install -y liblcm-dev
+      # 데비안 liblcm-dev엔 cmake config가 없어서 심(shim) 직접 생성:
+      sudo mkdir -p /usr/lib/x86_64-linux-gnu/cmake/lcm
+      # /usr/lib/x86_64-linux-gnu/cmake/lcm/lcmConfig.cmake 에 imported target 'lcm' 정의
+      # (기존 파일 백업해둠. 없으면: liblcm.so를 가리키는 imported library 'lcm' 만들면 됨)
+    ★ 빌드 (★미니PC라 병렬 제한 필수! 안 하면 발열/전력으로 PC가 뻗음):
+      cd /opt/zsrobot/zsrobot_ws/src/genisom_roamerx_open
+      CMAKE_BUILD_PARALLEL_LEVEL=4 colcon build --parallel-workers 1 \
+        --cmake-args -DCMAKE_BUILD_TYPE=Release
+      → install/ 이 src/genisom_roamerx_open/install 에 생김
+
+(5) genisom_l1_sdk  (로봇 제어 SDK, Python)
+    git clone https://github.com/zsibot/genisom_l1_sdk.git → /opt/zsrobot/
+    x86_64용 SDK 라이브러리 사용: lib/zsl-1w/x86_64/mc_sdk_zsl_1w_py*.so
+
+================================================================================
+4. 로봇(192.168.168.168) 측 설정 — ssh firefly@.. (비번 firefly), 이미 됨
+================================================================================
+
+로봇이 IPC와 유선(168망)으로 통신하게 설정 (재부팅/배터리교체엔 보존됨,
+단 펌웨어/운控 업데이트 시 초기화됨 → 그러면 아래 다시):
+
+(1) /opt/export/config/sdk_config.yaml
+      target_ip: "192.168.168.100"   (← IPC IP)
+      target_port: 43988
+
+(2) /opt/app_launch/start_motion_control_xgw.sh  (27행 부근)
+      export SDK_CLIENT_IP="192.168.168.168"
+
+(3) /etc/systemd/system/robot-launch.service 의 [Service]에:
+      Environment="ROBOT_NET_INTERFACES=eth0"
+      (부팅 시 eth0 IP 할당 기다림 → 운控이 IP 바인딩 실패 안 함)
+
+(4) 적용: sudo systemctl daemon-reload && sudo systemctl restart robot-launch
+    확인: mc_ctrl가 192.168.168.168:43997 (UDP) 바인딩
+      sudo lsof -i :43997 -P -n | grep mc_ctrl
+
+★ 로봇은 자체적으로 mc_ctrl + robot_forward + ecal2ros 를 ROS_DOMAIN_ID=24 에서 돌림.
+  우리(IPC, 도메인89)는 그걸 안 쓰고, genisom_l1_sdk(UDP 43997)로 직접 제어함.
+
+================================================================================
+5. 만들어둔 파일/스크립트 (전부 /opt/zsrobot/ 아래)
+================================================================================
+
+[제어 / 브리지]
+  cmd_vel_bridge.py     ★핵심. /cmd_vel_smoothed → 로봇 SDK move() + /odom/mc_odom & odom→base_link TF 발행
+                         (시작 시 일어서기, 50Hz 연속전송, 안전속도제한, yaw 데드밴드 보정, NaN보호)
+  map_to_odom.py        map→odom TF 발행 (localization + SDK odom 합성, 표준 odom 트리)
+  robot_standup.py / robot_liedown.py / robot_stop.py(passive) / robot_checkconnect.py
+  robot_move_test.py    수동 이동 테스트
+  cmd_monitor.py        /cmd_vel_smoothed 값을 /tmp/cmd_log.txt 에 기록(튜닝 디버그용)
+
+[전체 실행 스크립트]
+  start_nav_system.sh   ★자율주행 전체 기동 (라우터→라이다→localization→map_to_odom→스캔변환→Nav2)
+  zsrobot_ws/start_mapping.sh       SLAM 매핑 원클릭
+  zsrobot_ws/start_localization.sh  위치추정 원클릭
+  zsrobot_ws/test_lidar.sh          라이다 단독 점검
+
+[런치/발행 보조]
+  zsrobot_ws/lidar_pc2.launch.py    라이다 → /livox/lidar (PointCloud2)  ← localization/Nav2용
+  zsrobot_ws/front_lidar.launch.py  라이다 → /front_lidar (PointCloud2)  ← SLAM 매핑용 리맵
+  publish_2d_map.py / publish_viz_map.py / downsample_map.py  (지도 시각화 보조)
+  republish_map.sh
+
+[rviz / 설정]
+  rviz_localization.sh   위치추정 시각화
+  rviz_nav.sh            네비게이션 시각화 (Nav2 Goal/2D Pose Estimate 도구 포함)
+  navigo_params_real.yaml  ★Nav2 실로봇용 파라미터 (튜닝값 들어있음)
+
+[저장된 지도]  ~/.jszr/map/
+  map.pcd(3D점군 616MB) / map.pgm+map.yaml(2D격자) / map.txt(궤적)
+
+================================================================================
+6. TF 트리 / 핵심 토픽 (정상일 때)
+================================================================================
+
+TF:  map →(map_to_odom)→ odom →(cmd_vel_bridge/SDK)→ base_link →(static)→ livox_frame
+
+토픽:
+  /livox/lidar (PointCloud2), /livox/imu        라이다 원천
+  /front_lidar                                  SLAM 입력(매핑때만)
+  /laser_scan                                   3D→2D 변환(costmap 장애물)
+  /odom/localization_odom                       위치추정 결과(map 좌표)
+  /odom/mc_odom                                 로봇 다리 odometry(브리지가 발행)
+  /cmd_vel → /cmd_vel_smoothed                  Nav2 속도명령 (브리지가 smoothed 구독)
+  /map, /global_costmap/costmap, /local_costmap/costmap
+
+================================================================================
+7. 재부팅 후 복구 절차 (로봇/IPC 껐다 켰을 때)
+================================================================================
+
+전부 자동 보존됨: NIC 고정IP, ROS2 환경, 빌드물, 로봇 mc_ctrl 설정, Nav2 파라미터.
+
+1) 로봇 켜지고 ~40초 대기 (mc_ctrl가 43997 바인딩될 때까지)
+   확인:  ping 192.168.168.168 ;  ssh firefly@.. 'sudo lsof -i :43997|grep mc_ctrl'
+2) 라이다 확인:  ping 192.168.1.162
+3) IPC에서 전체 시스템 기동:  bash /opt/zsrobot/start_nav_system.sh
+4) 로봇 제어 연결(별도 터미널, 로봇 일어섬):
+   python3 /opt/zsrobot/cmd_vel_bridge.py /cmd_vel_smoothed
+5) rviz:  bash /opt/zsrobot/rviz_nav.sh  → 2D Pose Estimate → Nav2 Goal
+
+자세한 사용법은 [02_매핑_Nav2_메뉴얼.txt]
+
+================================================================================
+8. 핵심 트러블 / 알아둘 것 (★ 다 겪은 것들)
+================================================================================
+
+- 라이다: 반드시 Mid-360S 전용(MID360s_config / msg_MID360s_launch). 구형 쓰면 핸드셰이크 실패.
+- 로봇 제어: 20~50Hz 연속전송 필수. 3초 무통신이면 자동으로 엎드림(안전기능).
+  → 스크립트가 끝나면 로봇이 앉는 건 정상. SDK 명령은 1회만 호출하고 SDK 내부스레드가 스트리밍.
+- SDK 세션은 하나만(43988 포트). odom 읽기+제어는 cmd_vel_bridge 한 노드에서 같이 함.
+- 미니PC 빌드는 반드시 병렬 제한(CMAKE_BUILD_PARALLEL_LEVEL=4 --parallel-workers 1).
+- ros2 CLI(topic echo/hz/lifecycle)가 zenoh에서 자주 멈춤 → rviz로 보는 게 확실.
+- 위치추정 재시작하면 점프함 → rviz "2D Pose Estimate"로 로봇 실제 위치 찍어야 수렴.
+- Nav2는 odom→base_link TF가 있어야 활성화됨 → cmd_vel_bridge(브리지) 먼저 떠야 함.
+- pgrep/pkill 패턴에 스크립트 이름 그대로 쓰면 자기 셸을 죽임 → '[c]md_vel' 처럼 대괄호 트릭 사용.
+
+================================================================================

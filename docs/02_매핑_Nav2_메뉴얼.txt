@@ -1,0 +1,160 @@
+================================================================================
+ zsRobot — 매핑(SLAM) & 자율주행(Nav2) 사용 메뉴얼
+ 최종 업데이트: 2026-06-23
+================================================================================
+
+세팅/설치는 [01_세팅정리.txt] 참조. 이 문서는 "실제로 돌리는 법".
+모든 명령은 IPC(und@192.168.0.68)에서 실행. 새 터미널은 ~/.bashrc가 환경 자동 설정.
+
+★ 안전수칙
+  - 로봇이 일어서거나 움직이는 동작은 반드시 옆에서 감독. 주변 넓은 공간 확보.
+  - 비상정지: 제어 브리지 터미널에서 Ctrl+C (로봇 멈추고 앉음).
+            또는  python3 /opt/zsrobot/robot_stop.py  (힘풀기=passive)
+  - SDK 제어 중엔 게임패드 리모컨이 비활성됨(SDK 우선순위).
+
+================================================================================
+A. 로봇 수동 제어 (간단 동작 확인)
+================================================================================
+
+  python3 /opt/zsrobot/robot_checkconnect.py   # 연결 확인(안 움직임)
+  python3 /opt/zsrobot/robot_standup.py        # 일어서기
+  python3 /opt/zsrobot/robot_liedown.py        # 앉기
+  python3 /opt/zsrobot/robot_stop.py           # 비상 힘풀기(passive)
+
+* 주의: 위 스크립트는 1회 동작 후 종료 → 3초 뒤 로봇이 자동으로 엎드림(정상).
+  계속 서있게 하려면 cmd_vel_bridge(B-2) 사용.
+
+================================================================================
+B. SLAM 매핑 — 새 지도 만들기
+================================================================================
+
+B-1) 매핑 시작
+   bash /opt/zsrobot/zsrobot_ws/start_mapping.sh
+   → 라우터 + 라이다(/front_lidar) + FAST-LIO SLAM 자동 기동 + 매핑 ACTIVE 자동 호출
+
+B-2) (선택) 로봇을 SLAM 돌리며 자율로 못 움직이므로, 사람이 들거나 천천히 밀어서 이동.
+     공간을 골고루 한 바퀴 스캔.  (로봇 다리로 걷게 하려면 별도 터미널에서
+     python3 /opt/zsrobot/cmd_vel_bridge.py /cmd_vel  후 수동 cmd_vel 발행 — 보통은 사람이 이동)
+
+B-3) (선택) rviz로 보면서:
+   별도 터미널:  ros2 run rviz2 rviz2
+   - Add → /world_points (PointCloud2) : 누적되는 3D 지도
+   - Fixed Frame: camera_init 또는 odom
+
+B-4) 다 돌았으면 지도 저장 (★별도 터미널에서):
+   source /opt/ros/humble/setup.bash
+   source /opt/zsrobot/zsrobot_ws/src/genisom_roamerx_open/install/setup.bash
+   export RMW_IMPLEMENTATION=rmw_zenoh_cpp ROS_DOMAIN_ID=89
+   ros2 service call /slam_state_service robots_dog_msgs/srv/MapState "{data: 5}"
+   → 저장 위치:  ~/.jszr/map/  (map.pcd 3D점군 / map.pgm+map.yaml 2D격자 / map.txt 궤적)
+
+B-5) 매핑 종료: start_mapping.sh 터미널에서 Ctrl+C
+
+[SLAM 상태 서비스 값]  /slam_state_service (robots_dog_msgs/srv/MapState, uint8 data)
+   3 = ACTIVE(매핑시작, start_mapping.sh가 자동호출),  5 = SAVE(저장),  0=STABLE 등
+
+================================================================================
+C. 자율주행(Nav2) — 저장된 지도로 목적지 주행
+================================================================================
+
+순서: 시스템기동 → 제어브리지 → rviz → 위치잡기 → 목적지
+
+C-1) 전체 시스템 기동 (라우터/라이다/위치추정/스캔변환/Nav2)
+   bash /opt/zsrobot/start_nav_system.sh
+   * Nav2는 처음엔 active 0 (브리지 없어서 odom 프레임 미완성). 정상. C-2 하면 활성화됨.
+
+C-2) 로봇 제어 브리지 (★로봇 일어섬) — 별도 터미널
+   python3 /opt/zsrobot/cmd_vel_bridge.py /cmd_vel_smoothed
+   → odom→base_link TF 발행되며 Nav2가 active 됨. 로봇이 서서 명령 대기.
+
+C-3) rviz 띄우기 (MobaXterm 등 X11 가능한 터미널)
+   bash /opt/zsrobot/rviz_nav.sh
+
+C-4) ★ 위치 잡기 (제일 중요) — "2D Pose Estimate"
+   - rviz 상단 "2D Pose Estimate" 클릭
+   - 지도에서 로봇의 "실제 현재 위치"에 클릭 + 로봇이 향한 방향으로 드래그 후 놓기
+   - 라이다 스캔(빨강)이 지도 벽과 겹치면 위치추정 성공
+   * 안 겹치면 다시 찍기. 재부팅 후엔 항상 이 단계 필요(위치추정이 점프하므로).
+
+C-5) 목적지 — "Nav2 Goal"
+   - rviz 상단 "Nav2 Goal" 클릭 → 지도의 빈 곳(검은 벽 아닌 곳)에 클릭 + 방향 드래그
+   - → 로봇이 경로 계획하고 자율주행. 장애물(벽/사람/물체) 자동 회피.
+
+C-6) 종료: 각 터미널 Ctrl+C (브리지 Ctrl+C → 로봇 앉음)
+
+================================================================================
+D. 회피 동작 / Nav2 파라미터 튜닝
+================================================================================
+
+파라미터 파일:  /opt/zsrobot/navigo_params_real.yaml
+파라미터 바꾼 뒤 적용:
+  (a) inflation_radius 등 일부는 런타임 적용 가능:
+      ros2 param set /local_costmap/local_costmap inflation_layer.inflation_radius 0.6
+      ros2 param set /global_costmap/global_costmap inflation_layer.inflation_radius 0.6
+  (b) MPPI critic, motion_model 등은 Nav2 재시작 필요(아래 E 방식).
+
+★ 현재 튜닝값 (안정 동작 확인됨):
+  - motion_model: "DiffDrive"   (앞+회전. 흔들림 없이 부드러움)
+  - 글로벌 costmap plugins: [static_layer, obstacle_layer, inflation_layer]
+      ← ★ obstacle_layer 추가가 핵심. 글로벌 경로가 실시간 장애물(의자 등)을 피해 그려짐.
+  - inflation_radius: 0.6  (장애물 회피 여유. 스치면 ↑(0.7~0.9), 너무 크게돌면 ↓(0.45))
+  - CostCritic cost_weight: 30  (회피 강도)
+  - vx_max: 0.4  (주행 최고속도. 빠르면 반응늦음 → 낮추면 안전)
+
+[증상별 조정]
+  - 장애물 밀고 지나감     → 글로벌 obstacle_layer 있는지 확인 + CostCritic↑ + inflation↑
+  - 장애물에 너무 붙어 스침 → inflation_radius ↑ (0.6→0.7)
+  - 너무 크게 빙 돌아감     → inflation_radius ↓ (0.6→0.45)
+  - 좌우로 게걸음(crab)/지그재그 → motion_model "DiffDrive" 유지(Omni는 옆걸음하다 흔들림),
+                              글로벌 경로가 장애물 피하게 해서 로봇은 경로만 따르게.
+  - 회전이 뚝뚝/안 돎      → 브리지 yaw 데드밴드 확인(작은 yaw를 0.1로 스냅). cmd_vel_bridge.py.
+
+[디버그: MPPI가 실제로 내는 명령 보기]
+   cmd_monitor.py 가 /cmd_vel_smoothed 를 /tmp/cmd_log.txt 에 기록.
+     nohup python3 /opt/zsrobot/cmd_monitor.py >/dev/null 2>&1 &
+   주행 후:  tail -30 /tmp/cmd_log.txt   (vx=전진, vy=옆걸음, wz=회전)
+
+================================================================================
+E. Nav2만 재시작 (파라미터 바꾼 뒤 — localization 유지, 2D Pose 재설정 불필요)
+================================================================================
+
+전체(start_nav_system.sh) 재시작하면 위치추정도 초기화돼 2D Pose를 다시 찍어야 함.
+파라미터만 바꿨으면 Nav2 노드만 갈아끼우면 됨:
+
+1) Nav2 노드만 종료 (router/라이다/localization/브리지는 유지):
+   for p in $(pgrep -f 'controller_server|bt_navigator|planner_server|behavior_server|velocity_smoother|waypoint_follower|lifecycle_manager|navigo_map_server|navigation_launch'); do sudo kill -9 $p; done
+
+2) Nav2 재실행:
+   source /opt/ros/humble/setup.bash
+   source /opt/zsrobot/zsrobot_ws/install/setup.bash
+   source /opt/zsrobot/zsrobot_ws/src/genisom_roamerx_open/install/setup.bash
+   export RMW_IMPLEMENTATION=rmw_zenoh_cpp ROS_DOMAIN_ID=89
+   ros2 launch robot_navigo navigation_launch.py \
+     use_sim_time:=false autostart:=true \
+     map:=/home/und/.jszr/map/map.yaml \
+     params_file:=/opt/zsrobot/navigo_params_real.yaml
+
+3) "Managed nodes are active" 뜨면 OK (브리지가 떠 있어야 활성화됨).
+
+================================================================================
+F. 자주 막히는 것
+================================================================================
+
+- rviz에 지도/로봇이 안 뜸:
+   * Fixed Frame이 "map"인지 확인.
+   * "Frame [map] does not exist" → localization이 죽었거나 미수렴. 프로세스 확인 + 2D Pose.
+   * 2D 지도(/map)는 Map 디스플레이, 라이다는 /aligned_points 또는 /livox/lidar.
+- 목적지 찍어도 안 움직임:
+   * 브리지(cmd_vel_bridge) 떠 있나? Nav2 active인가? localization 수렴했나(2D Pose)?
+- 로봇이 갑자기 앉음: 3초 무통신 자동엎드림. 브리지가 떠 있어야 계속 서있음. (정상 안전동작)
+- 위치추정이 마구 점프: 2D Pose Estimate로 실제 위치를 정확히(방향까지) 찍기.
+- ros2 topic echo/hz가 멈춤: zenoh CLI 특성. rviz로 확인하는 게 빠름.
+- 로봇/IPC 재부팅 후: [01_세팅정리.txt] 7번(복구 절차) 그대로.
+
+================================================================================
+요약 (자율주행 한 번에)
+================================================================================
+  터미널1:  bash /opt/zsrobot/start_nav_system.sh
+  터미널2:  python3 /opt/zsrobot/cmd_vel_bridge.py /cmd_vel_smoothed   (로봇 일어섬)
+  터미널3:  bash /opt/zsrobot/rviz_nav.sh   → 2D Pose Estimate → Nav2 Goal
+================================================================================
